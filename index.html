@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>3D Car Explorer | CPS 5745</title>
+<script src="https://cdn.jsdelivr.net/npm/d3@7"></script>
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+"three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}
+</script>
+<style>
+  :root{--ink:#172b40;--muted:#5b6b7c;--bg:#eef2f6;--card:#fff;--a:#287ba0}
+  *{box-sizing:border-box}
+  body{font:15px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--ink);margin:0}
+  header{background:var(--ink);color:#fff;padding:18px 24px}
+  header h1{margin:0;font-size:24px} header p{margin:4px 0 0;opacity:.85}
+  main{max-width:1240px;margin:auto;padding:18px;display:grid;gap:16px;
+       grid-template-columns:repeat(auto-fit,minmax(min(100%,520px),1fr))}
+  section{background:var(--card);border-radius:12px;padding:16px 18px;min-width:0}
+  h2{margin:0 0 10px;font-size:17px}
+  #viewer{height:360px;border-radius:8px;overflow:hidden;background:#e8eef5}
+  canvas{display:block}
+  select{padding:6px 8px;font:inherit}
+  label{margin-right:14px;white-space:nowrap}
+  table{border-collapse:collapse;width:100%;font-size:14px}
+  td,th{padding:4px 6px;border-bottom:1px solid #e3e8ee;text-align:left}
+  td.num{text-align:right;font-variant-numeric:tabular-nums}
+  .note{color:var(--muted);font-size:13px}
+  svg{width:100%;height:auto} .axis-label{font-size:12px;fill:var(--ink)}
+  #tip{position:fixed;pointer-events:none;background:var(--ink);color:#fff;padding:6px 9px;
+       border-radius:6px;font-size:13px;display:none;max-width:260px;z-index:10}
+  .controls{margin-bottom:8px}
+  footer{max-width:1240px;margin:auto;padding:4px 18px 24px;font-size:13px;color:var(--muted)}
+  a{color:var(--a)} #error{color:#b00020;font-weight:600;margin:0 24px}
+</style>
+</head>
+<body>
+<header>
+  <h1>3D Car Explorer</h1>
+  <p>Five ModelNet40 car meshes alongside a public car price and performance dataset</p>
+</header>
+<p id="error"></p>
+<main>
+  <section>
+    <h2>Mesh viewer</h2>
+    <div class="controls"><label>Mesh <select id="mesh"></select></label>
+      <label><input type="checkbox" id="zup" checked> Source is Z-up</label>
+      <span class="note">Drag to rotate · scroll to zoom</span></div>
+    <div id="viewer"></div>
+  </section>
+  <section>
+    <h2>Selected mesh measurements</h2>
+    <table id="stats"></table>
+    <p class="note">Coordinates are in unspecified model units: ModelNet40 does not record real
+      vehicle dimensions, so these numbers are not metres or feet. Meshes are not matched to any
+      record in the price data (no shared identifier exists).</p>
+    <p><a id="source" target="_blank" rel="noopener">Open this mesh's source file</a></p>
+  </section>
+  <section>
+    <h2>Mean price by brand</h2>
+    <div class="controls">
+      <label>Body type <select id="body"><option value="">All</option></select></label>
+      <label>Fuel <select id="fuel"><option value="">All</option></select></label>
+      <span id="count" class="note"></span>
+    </div>
+    <div id="bar"></div>
+    <p class="note">Click a bar to highlight that brand in the scatter plot; click again to clear.</p>
+  </section>
+  <section>
+    <h2>Horsepower vs price</h2>
+    <div id="scatter"></div>
+    <p class="note">Each dot is one record. Colour = body type. Filters above apply to both charts.</p>
+  </section>
+</main>
+<footer>
+  Sources: <a href="https://drive.google.com/drive/folders/1i8I1LW76CKk8ZkmxFJRdoC1e-qOMSxCi" target="_blank" rel="noopener">Instructor ModelNet40 folder</a> ·
+  <a href="https://modelnet.cs.princeton.edu/" target="_blank" rel="noopener">Princeton ModelNet</a> ·
+  <a href="https://www.kaggle.com/datasets/hellbuoy/car-price-prediction" target="_blank" rel="noopener">Kaggle: Car Price Prediction (hellbuoy)</a><span id="meta"></span>.
+  The price data is a learning dataset of historical US prices, not current market quotes.
+</footer>
+<div id="tip"></div>
+<script type="module">
+import * as THREE from 'three';
+import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
+
+const $ = id => document.getElementById(id);
+const get = async url => { const r = await fetch(url); if (!r.ok) throw Error(`${url} returned ${r.status}`); return r.json(); };
+const tip = $('tip');
+const showTip = (e, html) => { tip.innerHTML = html; tip.style.display = 'block';
+  tip.style.left = (e.clientX + 14) + 'px'; tip.style.top = (e.clientY + 14) + 'px'; };
+const hideTip = () => tip.style.display = 'none';
+const fmt = d3.format(',.4~f'), usd = d3.format('$,.0f');
+
+try {
+  const [meshes, cars, meta] = await Promise.all([get('api/meshes'), get('api/cars'), get('api/metadata')]);
+  $('meta').textContent = ` (license: ${meta.license}; downloaded ${meta.download_date})`;
+
+  // ---------- Three.js viewer ----------
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0xe8eef5);
+  const camera = new THREE.PerspectiveCamera(40, 1, 0.01, 100);
+  camera.position.set(2.6, 1.6, 2.6);
+  const renderer = new THREE.WebGLRenderer({antialias: true});
+  renderer.setPixelRatio(window.devicePixelRatio);
+  $('viewer').append(renderer.domElement);
+  const controls = new OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+  scene.add(new THREE.HemisphereLight(0xffffff, 0x445566, 2));
+  const sun = new THREE.DirectionalLight(0xffffff, 2.5); sun.position.set(3, 5, 4); scene.add(sun);
+  scene.add(new THREE.GridHelper(4, 20, 0x99a7b5, 0xc9d3dc));
+  new ResizeObserver(() => { const w = $('viewer').clientWidth, h = $('viewer').clientHeight;
+    renderer.setSize(w, h); camera.aspect = w / h; camera.updateProjectionMatrix(); }).observe($('viewer'));
+  renderer.setAnimationLoop(() => { controls.update(); renderer.render(scene, camera); });
+
+  let object = null, request = 0;
+  meshes.forEach(m => $('mesh').add(new Option(`${m.model_id} (${m.triangles.toLocaleString()} triangles)`, m.model_id)));
+
+  async function loadMesh() {
+    const id = $('mesh').value, m = meshes.find(x => x.model_id === id), token = ++request;
+    const g = await get('api/mesh/' + encodeURIComponent(id));
+    if (token !== request) return;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(g.vertices.flat(), 3));
+    geo.setIndex(g.triangles.flat());
+    if ($('zup').checked) geo.rotateX(-Math.PI / 2);  // ModelNet stores Z-up; Three.js is Y-up
+    geo.computeBoundingBox();
+    const size = geo.boundingBox.getSize(new THREE.Vector3()), s = 2 / Math.max(size.x, size.y, size.z);
+    geo.center(); geo.scale(s, s, s); geo.computeBoundingBox();
+    geo.translate(0, -geo.boundingBox.min.y, 0);  // sit on the grid
+    geo.computeVertexNormals();
+    if (object) { scene.remove(object); object.geometry.dispose(); object.material.dispose(); }
+    object = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({color: 0x287ba0, side: THREE.DoubleSide, flatShading: true}));
+    scene.add(object);
+    controls.target.set(0, 0.4, 0);
+    const rows = [['Source file', m.filename], ['Vertices', m.vertices.toLocaleString()],
+      ['Triangles', m.triangles.toLocaleString()],
+      ['Extent X / Y / Z', m.extents.map(fmt).join(' / ')],
+      ['Bounds min', m.bounds_min.map(fmt).join(', ')], ['Bounds max', m.bounds_max.map(fmt).join(', ')],
+      ['Surface area (units²)', fmt(m.surface_area)], ['Longest : vertical extent', fmt(m.length_to_height)],
+      ['Watertight', m.watertight ? 'yes' : 'no'], ['Units', m.units]];
+    $('stats').innerHTML = rows.map(([k, v]) => `<tr><th>${k}</th><td class="num">${v}</td></tr>`).join('');
+    $('source').href = m.source_url;
+  }
+  $('zup').onchange = $('mesh').onchange = () => loadMesh().catch(e => $('error').textContent = e.message);
+  await loadMesh();
+
+  // ---------- D3 charts ----------
+  const bodies = [...new Set(cars.map(d => d.carbody))].sort();
+  bodies.forEach(b => $('body').add(new Option(b, b)));
+  [...new Set(cars.map(d => d.fueltype))].sort().forEach(f => $('fuel').add(new Option(f, f)));
+  const color = d3.scaleOrdinal(bodies, ['#287ba0', '#d0743c', '#3a9a6a', '#8a5bb5', '#c2475a']);
+  let selectedBrand = null;
+  const W = 560, H = 380, M = {top: 14, right: 16, bottom: 96, left: 78};
+  const iw = W - M.left - M.right, ih = H - M.top - M.bottom;
+
+  function frame(id) {
+    d3.select('#' + id).selectAll('*').remove();
+    return d3.select('#' + id).append('svg').attr('viewBox', `0 0 ${W} ${H}`)
+      .append('g').attr('transform', `translate(${M.left},${M.top})`);
+  }
+  function axisLabels(g, xText, yText, xOffset) {
+    g.append('text').attr('class', 'axis-label').attr('x', iw / 2).attr('y', ih + xOffset)
+      .attr('text-anchor', 'middle').text(xText);
+    g.append('text').attr('class', 'axis-label').attr('transform', 'rotate(-90)')
+      .attr('x', -ih / 2).attr('y', -62).attr('text-anchor', 'middle').text(yText);
+  }
+
+  function draw() {
+    const rows = cars.filter(d => (!$('body').value || d.carbody === $('body').value)
+                               && (!$('fuel').value || d.fueltype === $('fuel').value));
+    $('count').textContent = `${rows.length} of ${cars.length} records`;
+    if (selectedBrand && !rows.some(d => d.brand === selectedBrand)) selectedBrand = null;
+
+    // Bar chart: mean price by brand
+    const avg = d3.rollups(rows, v => ({mean: d3.mean(v, d => d.price), n: v.length}), d => d.brand)
+                  .sort((a, b) => b[1].mean - a[1].mean);
+    let g = frame('bar');
+    const x = d3.scaleBand().domain(avg.map(d => d[0])).range([0, iw]).padding(0.18);
+    const y = d3.scaleLinear().domain([0, d3.max(avg, d => d[1].mean) || 1]).nice().range([ih, 0]);
+    g.append('g').attr('transform', `translate(0,${ih})`).call(d3.axisBottom(x))
+      .selectAll('text').attr('transform', 'rotate(-55)').style('text-anchor', 'end');
+    g.append('g').call(d3.axisLeft(y).ticks(6).tickFormat(usd));
+    g.selectAll('rect').data(avg).join('rect')
+      .attr('x', d => x(d[0])).attr('y', d => y(d[1].mean)).attr('width', x.bandwidth())
+      .attr('height', d => ih - y(d[1].mean)).style('cursor', 'pointer')
+      .attr('fill', d => !selectedBrand || d[0] === selectedBrand ? '#287ba0' : '#c3d4df')
+      .on('pointermove', (e, d) => showTip(e, `<b>${d[0]}</b><br>Mean price: ${usd(d[1].mean)}<br>Records: ${d[1].n}`))
+      .on('pointerleave', hideTip)
+      .on('click', (e, d) => { selectedBrand = selectedBrand === d[0] ? null : d[0]; draw(); });
+    axisLabels(g, 'Brand (parsed from CarName)', 'Mean price (USD)', 88);
+
+    // Scatter: horsepower vs price (axes fixed to full data so filters are comparable)
+    g = frame('scatter');
+    const sx = d3.scaleLinear().domain(d3.extent(cars, d => d.horsepower)).nice().range([0, iw]);
+    const sy = d3.scaleLinear().domain([0, d3.max(cars, d => d.price)]).nice().range([ih, 0]);
+    g.append('g').attr('transform', `translate(0,${ih})`).call(d3.axisBottom(sx));
+    g.append('g').call(d3.axisLeft(sy).ticks(6).tickFormat(usd));
+    g.selectAll('circle').data(rows).join('circle')
+      .attr('cx', d => sx(d.horsepower)).attr('cy', d => sy(d.price))
+      .attr('r', d => selectedBrand === d.brand ? 6 : 4)
+      .attr('fill', d => color(d.carbody)).attr('stroke', '#fff').attr('stroke-width', .6)
+      .attr('opacity', d => !selectedBrand || d.brand === selectedBrand ? 0.85 : 0.12)
+      .on('pointermove', (e, d) => showTip(e, `<b>${d.CarName}</b><br>${d.horsepower} hp · ${usd(d.price)}<br>${d.carbody}, ${d.fueltype}`))
+      .on('pointerleave', hideTip);
+    const legend = g.append('g').attr('transform', `translate(10,6)`);
+    bodies.forEach((b, i) => { const r = legend.append('g').attr('transform', `translate(0,${i * 16})`);
+      r.append('circle').attr('r', 5).attr('cx', 5).attr('fill', color(b));
+      r.append('text').attr('x', 14).attr('y', 4).attr('font-size', 11).text(b); });
+    axisLabels(g, 'Horsepower (hp)', 'Price (USD)', 42);
+  }
+  $('body').onchange = draw; $('fuel').onchange = draw;
+  draw();
+} catch (e) {
+  $('error').textContent = 'Error: ' + e.message;
+  console.error(e);
+}
+</script>
+</body>
+</html>

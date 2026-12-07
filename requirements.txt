@@ -1,0 +1,7 @@
+Flask>=3.0,<4
+gunicorn>=22,<24
+trimesh==5.2.2
+numpy
+pandas
+gdown==6.5.2
+kagglehub>=0.3
